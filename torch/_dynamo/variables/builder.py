@@ -333,7 +333,7 @@ from .nn_module import (
     UnspecializedBuiltinNNModuleVariable,
     UnspecializedNNModuleVariable,
 )
-from .optimizer import OptimizerVariable
+from .optimizer import _optimizer_tensor_owners, OptimizerVariable
 from .script_object import CustomClassObjectVariable, CustomClassVariable
 from .sdpa import SDPAParamsVariable
 from .sets import (
@@ -4266,7 +4266,12 @@ class VariableBuilder:
                 value, self.name, source=source
             )
 
-        if get_static_address_type(value) == "guarded":
+        # A fresh frame can use an optimizer-marked tensor as an input without
+        # inheriting the optimizer's lifetime. Its address guard still applies.
+        if get_static_address_type(value) == "guarded" and (
+            value not in _optimizer_tensor_owners
+            or value in self.tx.output.optimizer_tensors
+        ):
             # If it's a guarded tensor, we can install the parameter directly
             # into  the Fx graph instead of lifting it as an input. Lifting
             # offers no benefit,  such as regional compilation, since we still

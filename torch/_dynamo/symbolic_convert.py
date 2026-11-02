@@ -67,6 +67,7 @@ from torch._utils import normalize_path_separator
 from torch.fx.experimental.symbolic_shapes import guard_bool
 from torch.utils._functools import cache_method
 from torch.utils._pytree import tree_leaves
+from torch.utils.weak import WeakIdKeyDictionary
 
 from . import (
     config,
@@ -145,6 +146,7 @@ from .source import (
     get_global_source_name,
     GlobalSource,
     GlobalWeakRefSource,
+    is_from_optimizer_source,
     LocalCellSource,
     LocalSource,
     SkipGuardSource,
@@ -3604,6 +3606,65 @@ class InstructionTranslatorBase(
             code_context.get_context(new_code)["orig_graphmodule"] = weakref.ref(
                 orig_graphmodule_maybe
             )
+
+        if self.output.optimizer_tensors:
+            inherited = code_context.get_context(self.f_code).get("optimizer_tensors")
+            carried = (
+                inherited.copy() if inherited is not None else WeakIdKeyDictionary()
+            )
+
+            def record_optimizer_tensor(var: VariableTracker) -> None:
+                source = var.source
+                if source is None or not (
+                    is_from_optimizer_source(source)
+                    or isinstance(source, GlobalWeakRefSource)
+                ):
+                    return
+                if isinstance(var, LazyVariableTracker) and not var.is_realized():
+                    value = var.peek_value()
+                    if not isinstance(value, torch.Tensor):
+                        # An unrealized optimizer container can hold marked tensors.
+                        carried.update(self.output.optimizer_tensors)
+                        return
+                elif (
+                    isinstance(var, TensorVariable) and var.proxy.node.op == "get_attr"
+                ):
+                    target = var.proxy.node.target
+                    value = (
+                        self.output.nn_modules.get(target)
+                        if isinstance(target, str)
+                        else None
+                    )
+                else:
+                    return
+                if (
+                    isinstance(value, torch.Tensor)
+                    and value in self.output.optimizer_tensors
+                ):
+                    carried[value] = None
+
+            # The resume code reconstructs these live values. An ordinary input
+            # that happens to alias an optimizer tensor does not carry ownership.
+            VariableTracker.visit(
+                record_optimizer_tensor,
+                (
+                    self.stack,
+                    self.post_prune_cell_and_freevars,
+                    [
+                        self.symbolic_locals.get(
+                            bytecode_to_implicit.get(name, name) if is_leaf else name
+                        )
+                        for name in argnames
+                    ],
+                ),
+                side_effects=self.output.side_effects,
+            )
+            if carried:
+                ctx = code_context.get_context(new_code)
+                if "optimizer_tensors" in ctx:
+                    ctx["optimizer_tensors"].update(carried)
+                else:
+                    ctx["optimizer_tensors"] = carried
 
         # add resume function to the global scope
         self.output.install_resume_function_global(
