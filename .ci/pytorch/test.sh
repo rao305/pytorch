@@ -360,6 +360,8 @@ if [[ "$BUILD_ENVIRONMENT" == *asan* ]]; then
     export UBSAN_OPTIONS=print_stacktrace=1:suppressions=$PWD/ubsan.supp
     export PYTORCH_TEST_WITH_ASAN=1
     export PYTORCH_TEST_WITH_UBSAN=1
+    # DO NOT MERGE: let ASAN track Python object allocations (#210964)
+    export PYTHONMALLOC=malloc
     # TODO: Figure out how to avoid hard-coding these paths
     export ASAN_SYMBOLIZER_PATH=/usr/lib/llvm-21/bin/llvm-symbolizer
     export TORCH_USE_RTLD_GLOBAL=1
