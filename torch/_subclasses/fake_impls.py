@@ -2559,6 +2559,7 @@ def conv(
             has_guarding_hint(s) for s in weight.shape
         )
 
+        grad_weight_mem_fmt = None
         if not all_hinted:
             # TODO: We can make this a little more faithful with best effort
             # channels last detection (but only if it's statically obvious!)
@@ -2598,6 +2599,46 @@ def conv(
             mem_fmt = torch._C._conv_determine_backend_memory_format(
                 input_, weight, conv_backend
             )
+            # cuDNN/MIOpen derive grad_weight's layout from the input and
+            # grad_output, not the weight. convolution_backward passes the
+            # kernels input.contiguous(mem_fmt), which keeps its strides when it is
+            # ambiguous (e.g. [N, C, 1, 1] is both contiguous and
+            # channels_last), so it can suggest contiguous_format even though
+            # mem_fmt is channels_last.
+            grad_weight_mem_fmt = mem_fmt
+            if func is aten.convolution_backward.default and conv_backend in (
+                torch._C._ConvBackend.Cudnn,
+                torch._C._ConvBackend.Miopen,
+                torch._C._ConvBackend.MiopenDepthwise,
+            ):
+                # grad_output is converted with .to(input's format), so only
+                # the input matters.
+                if mem_fmt != torch.contiguous_format:
+                    grad_weight_mem_fmt = utils.suggest_memory_format(
+                        input_.contiguous(memory_format=mem_fmt)
+                    )
+            elif func is aten.convolution_backward.default and conv_backend in (
+                torch._C._ConvBackend.CudnnTranspose,
+                torch._C._ConvBackend.MiopenTranspose,
+            ):
+                # grad_output is converted with .contiguous(input's format),
+                # which leaves an ambiguous channels_last grad_output as is,
+                # and the backward-weight kernel is called with input and
+                # grad_output swapped. This holds even when mem_fmt is
+                # contiguous.
+                grad_output = new_kwargs["grad_output"]
+                if all(has_guarding_hint(s) for s in grad_output.shape):
+                    if grad_output.dim() == 3:
+                        grad_output = grad_output.unsqueeze(2)
+                    input_c = input_.contiguous(memory_format=mem_fmt)
+                    grad_output_c = grad_output.contiguous(
+                        memory_format=utils.suggest_memory_format(input_c)
+                    )
+                    grad_weight_mem_fmt = (
+                        torch._C._conv_determine_backend_memory_format(
+                            grad_output_c, input_c, conv_backend
+                        )
+                    )
 
     def convert(
         t: torch.Tensor | None, mem_fmt: torch.memory_format | None
@@ -2626,7 +2667,7 @@ def conv(
         else:
             return (
                 convert(out[0], mem_fmt),
-                convert(out[1], mem_fmt),
+                convert(out[1], grad_weight_mem_fmt),
                 convert(out[2], None),
             )
 
