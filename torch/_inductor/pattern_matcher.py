@@ -49,7 +49,7 @@ import re
 import textwrap
 import typing
 from abc import ABC, abstractmethod
-from collections import defaultdict
+from collections import Counter, defaultdict
 from collections.abc import Callable, Collection, Generator, Iterable, Mapping, Sequence
 from pathlib import Path
 from typing import Any, NoReturn, Protocol, Self, TypeVar
@@ -61,6 +61,7 @@ import torch.fx
 import torch.utils._pytree as pytree
 from torch._dispatch.python import enable_python_dispatcher
 from torch._dynamo.utils import counters
+from torch._logging import trace_structured
 from torch._prims_common import canonicalize_dim, is_integer_dtype
 from torch._subclasses.fake_tensor import (
     is_fake_tensor,
@@ -253,6 +254,11 @@ class Match:
 
     The args and kwargs are specific to the type of pattern that was matched and
     provide hints about what was matched.
+
+    When an `extra_check` rejects a coarse match, it may optionally set
+    `check_failure` to `(outcome, reason)` for miss-telemetry diagnostics
+    (populated by `register_replacement`'s `check_fn`; other predicates leave
+    it `None`, which is reported as `"extra_check_reject"`).
     """
 
     pattern: PatternExpr
@@ -262,6 +268,9 @@ class Match:
     targets: dict[_TargetExpr, torch.fx.node.Target]
     ctx: MatchContext
     replacement_graph: torch.fx.GraphModule | None
+    # set by register_replacement's check_fn on specific re-trace /
+    # re-match / extra_check failures: (outcome, debug reason head)
+    check_failure: tuple[str, str] | None
 
     def __init__(
         self,
@@ -281,6 +290,7 @@ class Match:
         self.targets = {}
         self.ctx = ctx
         self.replacement_graph = None
+        self.check_failure = None
 
     @property
     def graph(self) -> torch.fx.Graph:
@@ -463,6 +473,10 @@ class FailedMatch(RuntimeError):
     """
 
     format_string: str
+    # populated only when PatternExpr.match(..., track_depth=True) fails
+    # (otherwise 0/0); used for near-miss ranking, never for control flow
+    matched: int = 0
+    attempted: int = 0
 
     def __init__(self, format_string: str, *args: Any, **kwargs: Any) -> None:
         self.format_string = format_string
@@ -502,6 +516,9 @@ class MatchContext:
     pattern_to_node: dict[PatternExpr, torch.fx.Node | None]
     graph: torch.fx.Graph
     exclusive_node_set: list[NodeOrConstant]
+    track_depth: bool
+    n_matched: int
+    n_attempted: int
 
     def __init__(
         self,
@@ -509,11 +526,17 @@ class MatchContext:
         pattern_to_node: dict[PatternExpr, torch.fx.Node] | None = None,
         *,
         graph: torch.fx.Graph,
+        track_depth: bool = False,
     ) -> None:
         self.outputs = outputs
         self.pattern_to_node = {} if pattern_to_node is None else dict(pattern_to_node)
         self.graph = graph
         self.exclusive_node_set = []
+        self.track_depth = track_depth
+        # populated when track_depth=True; each visited sub-pattern counts once
+        # (reused already-matched sub-patterns are not recounted)
+        self.n_matched = 0
+        self.n_attempted = 0
 
     def match(self, pattern: PatternExpr, node: NodeOrConstant) -> MatchResult:
         """wrapper to check reused nodes in patterns"""
@@ -521,11 +544,18 @@ class MatchContext:
             if self.pattern_to_node[pattern] == node:
                 return Match(self, pattern)  # already checked this node
             else:
+                if self.track_depth:
+                    self.n_attempted += 1
                 return FailedMatch("repeated pattern differs")
+        track = self.track_depth and not isinstance(pattern, MultiOutputPattern)
+        if track:
+            self.n_attempted += 1
         m = pattern._match(node, self)
         if pattern in self.pattern_to_node:
             raise AssertionError("pattern already present in pattern_to_node")
         self.pattern_to_node[pattern] = node if m else None
+        if track and m and not isinstance(pattern, _TargetArgsExpr):
+            self.n_matched += 1
         return m
 
     def filter_multi_user_patterns(self) -> dict[PatternExpr, torch.fx.Node]:
@@ -544,15 +574,26 @@ class PatternExpr(ABC):
     @abstractmethod
     def _match(self, node: torch.fx.Node, ctx: MatchContext) -> MatchResult: ...
 
-    def match(self, node: torch.fx.Node) -> MatchResult:
+    def _match_with_ctx(self, node: torch.fx.Node, ctx: MatchContext) -> MatchResult:
         try:
-            return MatchContext([self], graph=node.graph).match(self, node)
+            result = ctx.match(self, node)
         except FailedMatch as e:
             # Drop the traceback: the caller keeps the returned FailedMatch in a
             # local, and its traceback would hold this frame and, via f_back, the
             # whole calling stack (e.g. the autograd backward that triggered a
             # lazy backward compile, with its real tensors) in a reference cycle.
-            return e.with_traceback(None)
+            result = e.with_traceback(None)
+        if ctx.track_depth and not is_match(result):
+            # Sub-pattern failures are usually returned rather than raised, so
+            # attach near-miss depth on both paths.
+            result.matched = ctx.n_matched
+            result.attempted = ctx.n_attempted
+        return result
+
+    def match(self, node: torch.fx.Node, *, track_depth: bool = False) -> MatchResult:
+        return self._match_with_ctx(
+            node, MatchContext([self], graph=node.graph, track_depth=track_depth)
+        )
 
     def has_multiple_users(self) -> bool:
         return False
@@ -1118,6 +1159,8 @@ class _TargetArgsExpr(_TargetExpr):
         if len(node_items) != len(self_items):
             raise AssertionError("node_items and self_items length mismatch")
 
+        if ctx.track_depth:
+            ctx.n_matched += 1
         m = Match(ctx, self)
         for pattern, child_node in zip(self_items, node_items):
             if isinstance(pattern, PatternExpr):
@@ -1289,9 +1332,17 @@ class ListOf(PatternExpr):
         matched = False
         for i, child_node in enumerate(node):
             child_ctx = MatchContext(
-                ctx.outputs, pattern_to_node, graph=child_node.graph
+                ctx.outputs,
+                pattern_to_node,
+                graph=child_node.graph,
+                track_depth=ctx.track_depth,
             )
-            child_match = child_ctx.match(self.pattern, child_node)
+            try:
+                child_match = child_ctx.match(self.pattern, child_node)
+            finally:
+                if ctx.track_depth:
+                    ctx.n_matched += child_ctx.n_matched
+                    ctx.n_attempted += child_ctx.n_attempted
             pattern_to_node = child_ctx.filter_multi_user_patterns()
             if not is_match(child_match):
                 if not self.partial:
@@ -1311,6 +1362,8 @@ class ListOf(PatternExpr):
 
 
 class MultiOutputPattern(PatternExpr):
+    """Matches a multi-output subgraph rooted at outputs[0] via shared anchor nodes."""
+
     outputs: list[PatternExpr | None]
 
     def __init__(self, outputs: Sequence[PatternExpr | None]) -> None:
@@ -1358,21 +1411,58 @@ class MultiOutputPattern(PatternExpr):
         self, pattern: PatternExpr, ctx: MatchContext
     ) -> MatchResult:
         prior = dict(ctx.pattern_to_node)
+        prior_matched = ctx.n_matched
+        prior_attempted = ctx.n_attempted
+        best_matched = prior_matched
+        best_attempted = prior_attempted
+        best_m: FailedMatch | None = None
         m: MatchResult = FailedMatch("no anchor found")
         for node in pattern.find_anchor_nodes(ctx, OrderedSet()):
-            m = ctx.match(pattern, node)
+            try:
+                m = ctx.match(pattern, node)
+            except FailedMatch:
+                if (
+                    ctx.track_depth
+                    and best_m is not None
+                    and (
+                        best_matched > ctx.n_matched
+                        or (
+                            best_matched == ctx.n_matched
+                            and best_attempted > ctx.n_attempted
+                        )
+                    )
+                ):
+                    ctx.n_matched = best_matched
+                    ctx.n_attempted = best_attempted
+                    raise best_m from None
+                raise
             if is_match(m):
                 return m
+            if ctx.track_depth and (
+                best_m is None
+                or ctx.n_matched > best_matched
+                or (ctx.n_matched == best_matched and ctx.n_attempted > best_attempted)
+            ):
+                best_matched = ctx.n_matched
+                best_attempted = ctx.n_attempted
+                best_m = m
             # revert any partial matches
             ctx.pattern_to_node = dict(prior)
+            ctx.n_matched = prior_matched
+            ctx.n_attempted = prior_attempted
+        if ctx.track_depth:
+            if best_m is not None:
+                ctx.n_matched = best_matched
+                ctx.n_attempted = best_attempted
+                return best_m
+            ctx.n_attempted += 1
         return m
 
-    def match(self, node: torch.fx.Node) -> MatchResult:
-        try:
-            return MatchContext(self.outputs, graph=node.graph).match(self, node)
-        except FailedMatch as e:
-            # See PatternExpr.match.
-            return e.with_traceback(None)
+    def match(self, node: torch.fx.Node, *, track_depth: bool = False) -> MatchResult:
+        return self._match_with_ctx(
+            node,
+            MatchContext(self.outputs, graph=node.graph, track_depth=track_depth),
+        )
 
     def pattern_eq(self, other: object) -> bool:
         if not super().pattern_eq(other):
@@ -1409,9 +1499,15 @@ class RepeatedExpr(PatternExpr):
         for anchor_node in self.inner_pattern.find_anchor_nodes(
             ctx, OrderedSet([node])
         ):
-            anchor_m = MatchContext([self], graph=node.graph).match(
-                self.inner_pattern, anchor_node
+            anchor_ctx = MatchContext(
+                [self], graph=node.graph, track_depth=ctx.track_depth
             )
+            try:
+                anchor_m = anchor_ctx.match(self.inner_pattern, anchor_node)
+            finally:
+                if ctx.track_depth:
+                    ctx.n_matched += anchor_ctx.n_matched
+                    ctx.n_attempted += anchor_ctx.n_attempted
             if not is_match(anchor_m):
                 return anchor_m
             m.extend(anchor_m)
@@ -1494,6 +1590,7 @@ class _PassDictsType(Protocol):
 class PatternEntry:
     pattern: PatternExpr
     extra_check: Callable[[Match], bool]
+    pattern_name: str | None = dataclasses.field(default=None, kw_only=True)
 
     def apply(self, match: Match, graph: torch.fx.Graph, node: torch.fx.Node) -> None:
         raise NotImplementedError
@@ -1557,7 +1654,6 @@ class ReplacementPatternEntry(PatternEntry):
     """
 
     normalize_args: Callable[..., list[Any]]
-    pattern_name: str | None = None  # Unique identifier for per-pattern telemetry
 
     @staticmethod
     def replace_with_graph(
@@ -2087,6 +2183,7 @@ def register_replacement(
 
         Recheck the match with the correct shapes.
         """
+        match.check_failure = None
         structured_match_kwargs = _unflatten_match_kwargs(
             match.kwargs, initial_arg_info
         )
@@ -2132,6 +2229,7 @@ def register_replacement(
 
             args = pytree.tree_map(refresh_arg, args)
             if invalid_args:
+                match.check_failure = ("invalid_args", "")
                 return False
 
             # Re-trace search_fn with the matched inputs to validate the match
@@ -2165,6 +2263,7 @@ def register_replacement(
                         )
                     except Exception as e:
                         log_trace_failure(search_fn, e)
+                        match.check_failure = ("specific_trace_fail", "trace_failure")
                         return False
 
                     # correct argnames in the graph
@@ -2198,6 +2297,7 @@ def register_replacement(
                         # not fit search_fn at all (e.g. a rank-3 graph
                         # against a pattern that indexes query.size(3))
                         log_trace_failure(search_fn, e)
+                        match.check_failure = ("specific_trace_fail", "trace_failure")
                         return False
 
                 specific_pattern = fx_to_pattern(
@@ -2246,6 +2346,16 @@ def register_replacement(
                             pass_name="replacement",
                         )
                 return True
+
+            if is_match(specific_pattern_match):
+                match.check_failure = ("extra_check_reject", "")
+            else:
+                reason = (
+                    _debug_reason(specific_pattern_match)
+                    if config.trace.pattern_matcher_misses
+                    else ""
+                )
+                match.check_failure = ("specific_fail", reason)
             return False
 
     def normalize_args(**kwargs: Any) -> list[Any]:
@@ -2742,6 +2852,18 @@ def _wrap_bound_method(fn: Any, argnames: list[str]) -> Any:
     return wrapper
 
 
+def _debug_reason(m: MatchResult) -> str:
+    """Format failure text for the debug artifact; callers must gate it
+    because formatting `str(m)` on every attempt is expensive."""
+    if is_match(m):
+        return ""
+    return _tsv_field(str(m)) or "failed"
+
+
+def _tsv_field(value: str, limit: int = 160) -> str:
+    return value.replace("\t", " ").replace("\n", " ")[:limit]
+
+
 class PatternMatcherPass:
     """
     Registry of patterns to match and replace in FX graphs.
@@ -2799,6 +2921,36 @@ class PatternMatcherPass:
         pass_name = self.pass_name if self.pass_name is not None else "pattern_matcher"
         if not isinstance(gm, torch.fx.GraphModule):
             raise AssertionError(f"expected GraphModule, got {type(gm)}")
+
+        # Miss counters are always on; per-site records are only materialized
+        # when trace.pattern_matcher_misses is enabled.
+        debug_misses = config.trace.pattern_matcher_misses
+        # ("pass", "node", "target", "pattern", "bucket", "matched", "reason")
+        miss_records: list[tuple[str, str, str, str, str, str, str]] = []
+
+        def record_debug_miss(
+            name: str | None,
+            node: torch.fx.Node,
+            target: torch.fx.node.Target,
+            bucket: str,
+            reason: str = "",
+            matched: str = "",
+        ) -> None:
+            # classes/functions repr with their address; keep the column reproducible
+            if isinstance(target, type) or inspect.isroutine(target):
+                tgt = getattr(target, "__qualname__", None) or target.__name__
+            else:
+                tgt = str(target)
+            head = (pass_name, node.name, str(tgt), name or "", bucket)
+            miss_records.append((*head, matched, reason))
+
+        per_pattern_key = f"{backend}_pattern_matcher_per_pattern"
+        coarse_fail_key = f"{backend}_pattern_matcher_coarse_fail"
+        rejected_key = f"{backend}_pattern_matcher_rejected"
+        discarded_key = f"{backend}_pattern_matcher_discarded"
+        coarse_fail_counters: Counter[str] | None = counters.get(coarse_fail_key)
+        debug_env = bool(os.environ.get("TORCHINDUCTOR_PATTERN_MATCH_DEBUG"))
+
         with GraphTransformObserver(gm, pass_name, self.subsystem):
             for node in sorted(itertools.chain.from_iterable(nodes), reverse=True):
                 target = extract_target(node)
@@ -2806,29 +2958,59 @@ class PatternMatcherPass:
                     if (node.op, target) not in self.patterns:
                         continue
 
+                key = (node.op, target)
+                entries = self.patterns.get(key)
+                if not entries:
+                    continue
+
                 # conservatively not applying pattern for cpu input,
                 # since some of the patterns induce codegen and split nodes.
                 # Note: we will only skip cpu compute if disable_cpp_codegen=True
                 if fallback_node_due_to_unsupported_type(node, allow_cpu_inputs=False):
+                    # no pattern was attempted: artifact only, never a counter
+                    if debug_misses:
+                        record_debug_miss(None, node, target, "skipped")
                     continue
 
-                for entry in self.patterns[(node.op, target)]:
+                for entry in entries:
                     if node._erased:
                         break
-                    m = entry.pattern.match(node)
+                    m = (
+                        entry.pattern.match(node, track_depth=True)
+                        if debug_misses
+                        else entry.pattern.match(node)
+                    )
+                    if not is_match(m):
+                        name = entry.pattern_name
+                        if name:
+                            if coarse_fail_counters is None:
+                                coarse_fail_counters = counters[coarse_fail_key]
+                            coarse_fail_counters[name] += 1
+                        if debug_misses:
+                            record_debug_miss(
+                                name,
+                                node,
+                                target,
+                                "coarse_fail",
+                                _debug_reason(m),
+                                f"{m.matched}/{m.attempted}",
+                            )
+                        continue
+
                     # pattern match crosses mutation barrier - discard
                     if (
-                        is_match(m)
-                        and len(
-                            OrderedSet(map(get_mutation_region_id_partial, m.nodes))
-                        )
+                        len(OrderedSet(map(get_mutation_region_id_partial, m.nodes)))
                         != 1
                     ):
+                        name = entry.pattern_name
+                        if name:
+                            counters[discarded_key][name] += 1
+                        if debug_misses:
+                            record_debug_miss(name, node, target, "discarded")
                         continue
                     # pattern match crosses stream boundary - discard
                     if (
-                        is_match(m)
-                        and len(
+                        len(
                             OrderedSet(
                                 (
                                     n.meta.get("custom", {}).get("stream", 0),
@@ -2840,11 +3022,16 @@ class PatternMatcherPass:
                         )
                         != 1
                     ):
+                        name = entry.pattern_name
+                        if name:
+                            counters[discarded_key][name] += 1
+                        if debug_misses:
+                            record_debug_miss(name, node, target, "discarded")
                         continue
                     if _should_debug_node(node.name):
                         log.warning("%s%s %s %s", node, node.args, m, entry.pattern)
 
-                    if is_match(m) and guard_or_false(entry.extra_check(m)):
+                    if guard_or_false(entry.extra_check(m)):
                         count += 1
                         if isinstance(entry, ReplacementPatternEntry):
                             mutation_region_refresh = (
@@ -2873,18 +3060,58 @@ class PatternMatcherPass:
                         counters[backend]["pattern_matcher_count"] += 1
                         counters[backend]["pattern_matcher_nodes"] += len(m.nodes)
 
-                        # Track per-pattern counts when debug mode is active
-                        if os.environ.get("TORCHINDUCTOR_PATTERN_MATCH_DEBUG"):
-                            if getattr(entry, "pattern_name", None):
-                                pattern_name = entry.pattern_name
-                            else:
-                                # Fallback: use pattern class name + operation target
-                                pattern_class = entry.pattern.__class__.__name__
-                                target = str(node.target)
-                                pattern_name = f"{pattern_class}_{target}"
+                        pattern_name = entry.pattern_name
+                        if pattern_name:
+                            counters[per_pattern_key][pattern_name] += 1
+                        elif debug_env:
+                            # Fallback: use pattern class name + operation target
+                            pattern_class = entry.pattern.__class__.__name__
+                            pattern_target = str(node.target)
+                            counters[per_pattern_key][
+                                f"{pattern_class}_{pattern_target}"
+                            ] += 1
+                    else:
+                        name = entry.pattern_name
+                        if name:
+                            counters[rejected_key][name] += 1
+                        if debug_misses:
+                            layer, reason = m.check_failure or (
+                                "extra_check_reject",
+                                "",
+                            )
+                            record_debug_miss(
+                                name,
+                                node,
+                                target,
+                                "rejected",
+                                f"{layer}: {reason}" if reason else layer,
+                            )
 
-                            pattern_key = f"{backend}_pattern_matcher_per_pattern"
-                            counters[pattern_key][pattern_name] += 1
+        if debug_misses:
+            # Emit even when there is nothing to report: an artifact with only
+            # the header means "this pass ran and nothing missed", which is not
+            # the same as "this pass did not run" (no artifact at all).
+            header = "\t".join(
+                ("pass", "node", "target", "pattern", "bucket", "matched", "reason")
+            )
+
+            def _miss_metadata() -> dict[str, str]:
+                meta = {
+                    "name": "pattern_matcher_misses",
+                    "encoding": "string",
+                    "pass_name": pass_name,
+                }
+                if self.subsystem is not None:
+                    meta["subsystem"] = self.subsystem
+                return meta
+
+            trace_structured(
+                "artifact",
+                metadata_fn=_miss_metadata,
+                payload_fn=lambda: "\n".join(
+                    [header, *("\t".join(map(_tsv_field, row)) for row in miss_records)]
+                ),
+            )
         return count
 
     def clear(self) -> None:
@@ -3226,7 +3453,8 @@ def joint_fwd_bwd(
 
     from .fx_passes.joint_graph import early_patterns
 
-    early_patterns.apply(gm.graph)
+    with config.patch({"trace.pattern_matcher_misses": False}):
+        early_patterns.apply(gm.graph)
 
     # remove in/out specs
     gm.graph._codegen = torch.fx.graph.CodeGen()
