@@ -5,6 +5,7 @@ import itertools
 import math
 import numbers
 import operator
+import struct
 import sys
 from collections.abc import Callable, Iterable
 from contextlib import nullcontext
@@ -239,7 +240,35 @@ def hardswish_backward(grad_output: Tensor, self: Tensor) -> Tensor:
 @register_decomposition(aten.threshold_backward)
 @out_wrapper("grad_input")
 def threshold_backward(grad_output: Tensor, self: Tensor, threshold: float):
-    return torch.where(self <= threshold, 0, grad_output)
+    # Like the eager kernel, compare self in the common dtype's opmath type
+    # against the unrounded threshold. Comparing in a bf16/fp16 dtype would
+    # round the threshold (bf16(0.3) == 0.30078125). Only self is upcast, so
+    # bf16/fp16 grad_output and the result stay in their own dtype.
+    computation_dtype, result_dtype = utils.elementwise_dtypes(
+        grad_output,
+        self,
+        type_promotion_kind=utils.ELEMENTWISE_TYPE_PROMOTION_KIND.DEFAULT,
+    )
+    self = self.to(result_dtype)
+    # The upcast is exact, so it can only change the result when the
+    # threshold rounds in result_dtype (not for relu's 0).
+    if computation_dtype != result_dtype and not _is_exact_in_reduced_float(
+        threshold, result_dtype
+    ):
+        self = self.to(computation_dtype)
+    return torch.where(self <= threshold, 0, grad_output.to(result_dtype))
+
+
+def _is_exact_in_reduced_float(x: object, dtype: torch.dtype) -> bool:
+    if type(x) not in (int, float) or dtype not in (torch.float16, torch.bfloat16):
+        return False
+    try:
+        if dtype == torch.float16:
+            return struct.unpack("<e", struct.pack("<e", x))[0] == x
+        (bits,) = struct.unpack("<I", struct.pack("<f", x))
+    except OverflowError:
+        return False
+    return bits & 0xFFFF == 0 and struct.unpack("<f", struct.pack("<I", bits))[0] == x
 
 
 @register_decomposition(aten.softshrink_backward)

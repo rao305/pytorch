@@ -1,5 +1,6 @@
 #define TORCH_ASSERT_ONLY_METHOD_OPERATORS
 #include <ATen/Dispatch.h>
+#include <ATen/OpMathType.h>
 #include <ATen/TensorIterator.h>
 #include <ATen/mps/MPSProfiler.h>
 #include <ATen/native/Activation.h>
@@ -100,7 +101,8 @@ static void hardtanh_backward_kernel(TensorIterator& iter, const Scalar& min, co
 
 static void threshold_kernel(TensorIteratorBase& iter, const Scalar& threshold, const Scalar& value) {
   AT_DISPATCH_ALL_TYPES_AND2(c10::kHalf, c10::kBFloat16, iter.common_dtype(), "threshold_mps", [&]() {
-    ThresholdParams<scalar_t> params{threshold.to<scalar_t>(), value.to<scalar_t>()};
+    using opmath_t = at::opmath_type<scalar_t>;
+    ThresholdParams<scalar_t, opmath_t> params{threshold.to<opmath_t>(), value.to<scalar_t>()};
     lib.exec_binary_kernel_with_params(
         iter,
         "threshold",

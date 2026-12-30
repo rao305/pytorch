@@ -226,24 +226,25 @@ REGISTER_BINARY_ALPHA_OP(leaky_relu_backward, bfloat, bfloat, bfloat);
 // `other`. Forward passes (self, self), backward passes (self, grad_output)
 // with value 0.
 struct threshold_functor {
-  template <typename T>
-  inline T operator()(const T x, const T other, const ThresholdParams<T> p) {
-    return x <= p.threshold ? p.value : other;
+  template <typename T, typename U>
+  inline T operator()(const T x, const T other, const ThresholdParams<T, U> p) {
+    return static_cast<U>(x) <= p.threshold ? p.value : other;
   }
 };
 
-#define REGISTER_THRESHOLD_OP(T)                  \
-  typedef ThresholdParams<T> ThresholdParams_##T; \
+// U must match at::opmath_type<T> on the host.
+#define REGISTER_THRESHOLD_OP(T, U)                  \
+  typedef ThresholdParams<T, U> ThresholdParams_##T; \
   REGISTER_BINARY_ALPHA_OP(threshold, T, ThresholdParams_##T, T)
 
-REGISTER_THRESHOLD_OP(float);
-REGISTER_THRESHOLD_OP(half);
-REGISTER_THRESHOLD_OP(bfloat);
-REGISTER_THRESHOLD_OP(long);
-REGISTER_THRESHOLD_OP(int);
-REGISTER_THRESHOLD_OP(short);
-REGISTER_THRESHOLD_OP(char);
-REGISTER_THRESHOLD_OP(uchar);
+REGISTER_THRESHOLD_OP(float, float);
+REGISTER_THRESHOLD_OP(half, float);
+REGISTER_THRESHOLD_OP(bfloat, float);
+REGISTER_THRESHOLD_OP(long, long);
+REGISTER_THRESHOLD_OP(int, int);
+REGISTER_THRESHOLD_OP(short, short);
+REGISTER_THRESHOLD_OP(char, char);
+REGISTER_THRESHOLD_OP(uchar, uchar);
 
 struct prelu_functor {
   template <typename T>

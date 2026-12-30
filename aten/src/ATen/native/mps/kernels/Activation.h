@@ -1,7 +1,8 @@
 #pragma once
 
 // Scalar params are kept at opmath (float) precision for every input dtype,
-// matching the CPU and CUDA kernels.
+// matching the CPU and CUDA kernels. ThresholdParams keeps threshold at
+// opmath_type<T> and value in T, as the CPU and CUDA kernels do.
 struct ELUParams {
   float alpha;
   float scale;
@@ -25,8 +26,8 @@ struct HardtanhParams {
   float max_val;
 };
 
-template <typename T>
+template <typename T, typename U>
 struct ThresholdParams {
-  T threshold;
+  U threshold;
   T value;
 };
