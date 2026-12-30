@@ -111,6 +111,7 @@ from ._aot_autograd.descriptors import (
 )
 from ._aot_autograd.functional_utils import _is_functional_graph
 from ._aot_autograd.graph_compile import is_opaque_node
+from ._aot_autograd.layouts import PARTITIONER_SAVED_COUNTS_META_KEY
 from ._aot_autograd.logging_utils import get_aot_graph_name
 from ._aot_autograd.utils import (
     _is_bwd_seed_offset,
@@ -328,6 +329,7 @@ def _extract_fwd_bwd_modules(
     saved_sym_nodes.clear()
     saved_sym_nodes.extend(saved_sym_nodes_binding + saved_sym_nodes_derived)
 
+    partitioner_saved_counts: tuple[int, int, int, int] | None = None
     if not omit_aot_autograd_runtime:
         # See Note [Activations with no version counter checks in eager]
         # Sort saved_values so that tensors with saved_tensor_with_no_vc_check=True
@@ -352,6 +354,12 @@ def _extract_fwd_bwd_modules(
         saved_values.clear()
         saved_values.extend(saved_values_with_vc_check + saved_values_no_vc_check)
         no_vc_check_start_idx = len(saved_values_with_vc_check)
+        partitioner_saved_counts = (
+            len(saved_values_with_vc_check),
+            len(saved_values_no_vc_check),
+            len(saved_opaque_objects) + len(saved_opaque_nodes),
+            len(saved_sym_nodes),
+        )
 
         # debug assert: given saved_values where the last k of them are expected to not
         # require VC checks, they should all have node metadata indicating so.
@@ -438,6 +446,8 @@ def _extract_fwd_bwd_modules(
 
     fwd_module = fx._lazy_graph_module._make_graph_module(joint_module, fwd_graph)
     bwd_module = fx._lazy_graph_module._make_graph_module(joint_module, bwd_graph)
+    if partitioner_saved_counts is not None:
+        fwd_module.meta[PARTITIONER_SAVED_COUNTS_META_KEY] = partitioner_saved_counts
     if (
         not omit_aot_autograd_runtime
         and inductor_config.post_grad_fusion_options.get(

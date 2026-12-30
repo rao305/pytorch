@@ -20,6 +20,7 @@ from ._partitioner_utils import (
     _splice_saved_vc_output_meta,
     must_recompute,
 )
+from .layouts import PARTITIONER_SAVED_COUNTS_META_KEY
 from .utils import (
     _is_fwd_seed_offset,
     get_default_generator,
@@ -423,6 +424,16 @@ def functionalize_rng_ops(
             fw_output_node, len(fw_outputs), insert_idx, len(fw_rng_state_outputs)
         )
         fw_output_node.update_arg(0, outputs)
+        if (
+            saved_counts := fw_module.meta.get(PARTITIONER_SAVED_COUNTS_META_KEY)
+        ) is not None:
+            num_vc, num_no_vc, num_opaque, num_symints = saved_counts
+            fw_module.meta[PARTITIONER_SAVED_COUNTS_META_KEY] = (
+                num_vc + len(fw_rng_state_outputs),
+                num_no_vc,
+                num_opaque,
+                num_symints,
+            )
     fw_module.recompile()
     bw_module.recompile()
     return fw_module, bw_module
