@@ -11,6 +11,7 @@ import functools
 import importlib
 import inspect
 import io
+import linecache
 import math
 import numbers
 import operator
@@ -1397,9 +1398,14 @@ class TestFX(JitTestCase):
         tracer = torch.fx.Tracer()
         tracer.record_stack_traces = True
 
-        graph = tracer.trace(M())
-        # saving the original list because we will insert new nodes as a part of a test
-        stack_traces = "\n".join([node.meta.get("stack_trace", "") for node in graph.nodes])
+        with unittest.mock.patch.object(
+            linecache, "getline", wraps=linecache.getline
+        ) as getline:
+            graph = tracer.trace(M())
+
+        stack_traces = "\n".join(node.stack_trace or "" for node in graph.nodes)
+        # In this non-recursive trace, each retained frame has one file header.
+        self.assertEqual(getline.call_count, stack_traces.count('File "'))
         FileCheck().check_count(
             "c = a + b", 1, exactly=True
         ).run(stack_traces.strip())
