@@ -5,7 +5,7 @@ from __future__ import annotations
 import copy
 import itertools
 import operator
-from typing import cast
+from typing import cast, TYPE_CHECKING
 
 import torch
 import torch._inductor.config
@@ -20,7 +20,16 @@ from ._partitioner_utils import (
     _splice_saved_vc_output_meta,
     must_recompute,
 )
-from .utils import get_default_generator, get_device_rng_state, supports_graphsafe_rng
+from .utils import (
+    _is_fwd_seed_offset,
+    get_default_generator,
+    get_device_rng_state,
+    supports_graphsafe_rng,
+)
+
+
+if TYPE_CHECKING:
+    from collections.abc import Sequence
 
 
 def get_schema_arg_idx(target: object, arg_name: str) -> int | None:
@@ -77,6 +86,23 @@ def has_recomputable_rng_ops(fx_g: fx.GraphModule) -> bool:
     return False
 
 
+def _find_fw_graphsafe_rng_insert_after(
+    placeholders: Sequence[fx.Node],
+) -> fx.Node | None:
+    """Return the last forward placeholder before fwd_seed/fwd_base_offset.
+
+    Runtime forward wrappers append graphsafe RNG states before
+    FunctionalizedRngRuntimeWrapper appends (seed, offset), so forward
+    fwd_rng_state_* placeholders must sit before _is_fwd_seed_offset inputs.
+    """
+    last_before_seed: fx.Node | None = None
+    for p in placeholders:
+        if _is_fwd_seed_offset(p):
+            break
+        last_before_seed = p
+    return last_before_seed
+
+
 def apply_graphsafe_rng_functionalization(
     fw_module: torch.fx.GraphModule,
     bw_module: torch.fx.GraphModule,
@@ -84,7 +110,7 @@ def apply_graphsafe_rng_functionalization(
     bw_node: torch.fx.Node,
     device: torch.device,
     rng_count: int,
-    last_fwd_input: torch.fx.Node,
+    last_fwd_input: torch.fx.Node | None,
     last_bwd_input: torch.fx.Node,
 ) -> tuple[torch.fx.Node, torch.fx.Node]:
     """
@@ -127,7 +153,12 @@ def apply_graphsafe_rng_functionalization(
     # Note: [Generator arguments in AOTDispatcher]
     # Generator arguments in AOTDispatcher are added to support graphsafe rng
     # functionalization. See note above [CUDA Graph Safe RNG Functionalization]
-    with fw_module.graph.inserting_after(last_fwd_input):
+    fw_insert_ctx = (
+        fw_module.graph.inserting_after(last_fwd_input)
+        if last_fwd_input is not None
+        else fw_module.graph.inserting_before(next(iter(fw_module.graph.nodes)))
+    )
+    with fw_insert_ctx:
         fwd_rng_state = fw_module.graph.placeholder(f"fwd_rng_state_{rng_count}")
         fwd_rng_state.meta["val"] = get_default_generator(device).clone_state()
         last_fwd_input = fwd_rng_state
@@ -270,7 +301,8 @@ def functionalize_rng_ops(
 
     fw_rng_state_outputs: list[fx.Node] = []
 
-    last_fwd_input = next(reversed(fw_module.graph.find_nodes(op="placeholder")))
+    fw_placeholders = list(fw_module.graph.find_nodes(op="placeholder"))
+    last_fwd_input = _find_fw_graphsafe_rng_insert_after(fw_placeholders)
     last_bwd_input = next(reversed(bw_module.graph.find_nodes(op="placeholder")))
 
     devices = OrderedSet(
@@ -428,7 +460,11 @@ def thread_graphsafe_rng_from_hops(
 
     rng_count = 0
     rng_string = "bwd_rng_state" if is_backward else "fwd_rng_state"
-    last_input = next(reversed(module.graph.find_nodes(op="placeholder")))
+    placeholders = list(module.graph.find_nodes(op="placeholder"))
+    if is_backward:
+        last_input: fx.Node | None = placeholders[-1] if placeholders else None
+    else:
+        last_input = _find_fw_graphsafe_rng_insert_after(placeholders)
     for hop_node in module.graph.find_nodes(
         op="call_function", target=torch.ops.higher_order.invoke_subgraph
     ):
@@ -439,7 +475,14 @@ def thread_graphsafe_rng_from_hops(
                 if rng_string in placeholder_node.name:
                     # Found a rng state placeholder in the hop graph, lets add
                     # the corresponding node in the outer graph
-                    with module.graph.inserting_after(last_input):
+                    insert_ctx = (
+                        module.graph.inserting_after(last_input)
+                        if last_input is not None
+                        else module.graph.inserting_before(
+                            next(iter(module.graph.nodes))
+                        )
+                    )
+                    with insert_ctx:
                         rng_state = module.graph.placeholder(
                             f"{rng_string}_{rng_count}"
                         )
