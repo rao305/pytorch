@@ -1416,6 +1416,48 @@ class TestFX(JitTestCase):
             "return a * b", 1, exactly=True
         ).run(stack_traces.strip())
 
+    def test_forward_trace_preserves_mapped_frames(self):
+        def generated(x):
+            return torch.relu(x)
+
+        class M(torch.nn.Module):
+            def forward(self, x):
+                return generated(x)
+
+        def mapped_frames(filename, lineno):
+            if (filename, lineno) == (generated.__code__.co_filename, call_line):
+                return [
+                    {"filename": "inner.py", "line": 0, "name": "forward"},
+                    {"filename": "outer.py", "line": 7, "name": "forward"},
+                ]
+            return None
+
+        call_line = generated.__code__.co_firstlineno + 1
+        tracer = torch.fx.Tracer()
+        tracer.record_stack_traces = True
+        tracer._record_forward_stack_traces_only = True
+        with (
+            unittest.mock.patch(
+                "torch._inductor.codecache.PyCodeCache.stack_frames_for_code",
+                mapped_frames,
+            ),
+            unittest.mock.patch.object(
+                torch._C._profiler,
+                "_capture_filtered_python_traceback",
+                wraps=torch._C._profiler._capture_filtered_python_traceback,
+            ) as capture,
+        ):
+            graph = tracer.trace(M())
+
+        capture.assert_called()
+        trace = next(n for n in graph.nodes if n.op == "call_function").stack_trace
+        self.assertIn("return generated(x)", trace)
+        self.assertNotIn("in generated", trace)
+        self.assertLess(
+            trace.index('File "outer.py", line 7, in forward'),
+            trace.index('File "inner.py", line 0, in forward'),
+        )
+
     def test_stack_traces_with_transformer(self):
         class M(torch.nn.Module):
             def forward(self, a, b):

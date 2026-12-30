@@ -19,6 +19,9 @@ TORCH_API std::vector<pybind11::object> py_symbolize(
 TORCH_API std::vector<nlohmann::json> json_symbolize(
     std::vector<CapturedTraceback*>& to_symbolize);
 
+// Capture the current Python stack, innermost first, including mapped frames.
+pybind11::list captureFilteredPythonTraceback(const pybind11::function& keep);
+
 // requires GIL to be held, frees any pending free frames
 TORCH_PYTHON_API void freeDeadCapturedTracebackFrames();
 

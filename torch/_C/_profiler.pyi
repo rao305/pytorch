@@ -1,3 +1,4 @@
+from collections.abc import Callable
 from enum import Enum
 from typing import Literal, TypeAlias
 from typing_extensions import deprecated
@@ -339,6 +340,10 @@ _cuspy: _CuspyModule
 class CapturedTraceback: ...
 
 def gather_traceback(python: bool, script: bool, cpp: bool) -> CapturedTraceback: ...
+
+def _capture_filtered_python_traceback(
+    keep: Callable[[str, str], bool], /
+) -> list[tuple[str, int, str]]: ...
 
 # The Dict has name, filename, line
 def symbolize_tracebacks(

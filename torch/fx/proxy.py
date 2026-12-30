@@ -175,6 +175,14 @@ _COPY_META_FIELDS = [
 _STACK_TRACE_ANCHORS: set[tuple[str, str]] = set()
 
 
+def _is_forward_frame(filename: str, name: str) -> bool:
+    return (
+        name == "forward"
+        or normalize_path_separator(filename).endswith("torch/__init__.py")
+        or (filename, name) in _STACK_TRACE_ANCHORS
+    )
+
+
 def _register_stack_trace_anchor(fn: Callable[..., Any]) -> None:
     code = getattr(fn, "__code__", None)
     if code is not None:
@@ -283,11 +291,33 @@ class TracerBase:
             node.meta["nn_module_stack"] = copy.copy(self.module_stack)
 
         if self.record_stack_traces and not node.stack_trace:
-            user_stack_summary = CapturedTraceback.extract().summary(lookup_lines=False)
-            if user_stack_summary:
-                user_stack_summary = self._filter_traceback_frames(user_stack_summary)
+            filter_frames = self._filter_traceback_frames
+            if (
+                self._record_forward_stack_traces_only
+                and isinstance(filter_frames, types.MethodType)
+                and filter_frames.__self__ is self
+                and filter_frames.__func__ is _DEFAULT_STACK_FILTER
+            ):
+                from torch.fx.experimental.symbolic_shapes import uninteresting_files
+
+                frames = torch._C._profiler._capture_filtered_python_traceback(
+                    _is_forward_frame
+                )
+                user_stack_summary = traceback.StackSummary.from_list(
+                    [
+                        traceback.FrameSummary(filename, line, name, lookup_line=False)
+                        for filename, line, name in reversed(frames)
+                        if filename not in uninteresting_files()
+                    ]
+                )
+            else:
+                user_stack_summary = CapturedTraceback.extract().summary(
+                    lookup_lines=False
+                )
                 if user_stack_summary:
-                    node.stack_trace = "".join(user_stack_summary.format()).strip()
+                    user_stack_summary = filter_frames(user_stack_summary)
+            if user_stack_summary:
+                node.stack_trace = "".join(user_stack_summary.format()).strip()
 
         log.debug("create_node %s", node)
         return node
@@ -302,13 +332,7 @@ class TracerBase:
             user_frames = [
                 frame
                 for frame in user_stack_summary
-                if (
-                    frame.name == "forward"
-                    or normalize_path_separator(frame.filename).endswith(
-                        "torch/__init__.py"
-                    )
-                    or (frame.filename, frame.name) in _STACK_TRACE_ANCHORS
-                )
+                if _is_forward_frame(frame.filename, frame.name)
             ]
         else:
             first_forward = -1
@@ -520,6 +544,9 @@ class TracerBase:
         iterator if ** is supposed to work in your custom tracer.
         """
         return Attribute(obj, "keys")()
+
+
+_DEFAULT_STACK_FILTER = TracerBase._filter_traceback_frames
 
 
 def _get_seq_nr(node_name: str = "") -> int | None:

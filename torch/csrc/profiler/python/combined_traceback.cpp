@@ -1,3 +1,4 @@
+#include <c10/util/ScopeExit.h>
 #include <c10/util/irange.h>
 #include <torch/csrc/autograd/function.h>
 #include <torch/csrc/autograd/python_anomaly_mode.h>
@@ -86,6 +87,23 @@ struct PythonTraceback : public CapturedTraceback::Python {
       const std::vector<CapturedTraceback::PyFrame>& to_symbolize,
       SymbolizedTracebacks& result) override {
     py::gil_scoped_acquire acquire;
+    visitFrames(to_symbolize, [&](py::handle filename,
+                                  py::handle name,
+                                  uint64_t line,
+                                  bool mapped) {
+      if (!mapped) {
+        result.tracebacks.emplace_back();
+      }
+      result.tracebacks.back().push_back(result.all_frames.size());
+      result.all_frames.emplace_back(unwind::Frame{
+          py::cast<std::string>(filename), py::cast<std::string>(name), line});
+    });
+  }
+
+  template <typename F>
+  static void visitFrames(
+      const std::vector<CapturedTraceback::PyFrame>& frames,
+      F visit) {
     py::str line_s = "line";
     py::str name_s = "name";
     py::str filename_s = "filename";
@@ -100,28 +118,19 @@ struct PythonTraceback : public CapturedTraceback::Python {
                                     .attr("stack_frames_for_code");
       }
     }
-    for (const auto& f : to_symbolize) {
+    for (const auto& f : frames) {
       auto f_code = (PyCodeObject*)f.code;
-      py::handle filename = f_code->co_filename;
+      // A Python callback can change co_filename while visiting this frame.
+      auto filename = py::reinterpret_borrow<py::object>(f_code->co_filename);
       py::handle funcname = f_code->co_name;
       auto lineno = PyCode_Addr2Line(f_code, f.lasti);
-      result.tracebacks.emplace_back();
-      result.tracebacks.back().push_back(result.all_frames.size());
-      result.all_frames.emplace_back(unwind::Frame{
-          py::cast<std::string>(filename),
-          py::cast<std::string>(funcname),
-          (uint64_t)lineno});
-      // find all the additional frames associated with inductor generated
-      // code
-      if (stack_frames_for_code.ptr()) {
+      visit(filename, funcname, static_cast<uint64_t>(lineno), false);
+      // A generated frame can map to user frames even if it is filtered out.
+      if (stack_frames_for_code) {
         py::object extra = stack_frames_for_code(filename, lineno);
         if (!extra.is_none()) {
           for (py::handle h : extra) {
-            result.tracebacks.back().push_back(result.all_frames.size());
-            result.all_frames.emplace_back(unwind::Frame{
-                py::cast<std::string>(h[filename_s]),
-                py::cast<std::string>(h[name_s]),
-                py::cast<uint64_t>(h[line_s])});
+            visit(h[filename_s], h[name_s], py::cast<uint64_t>(h[line_s]), true);
           }
         }
       }
@@ -298,6 +307,29 @@ std::vector<py::object> py_symbolize(
   for (const auto& sc : to_symbolize) {
     result.push_back(py_unique_frames.at(cached_frames.at(sc)));
   }
+  return result;
+}
+
+py::list captureFilteredPythonTraceback(const py::function& keep) {
+  PythonTraceback unwinder;
+  auto frames = unwinder.gather();
+  // We still hold the GIL, including when the predicate raises.
+  auto cleanup = c10::make_scope_exit([&] { unwinder.clear(frames); });
+  py::list result;
+  PythonTraceback::visitFrames(
+      frames, [&](py::handle filename, py::handle name, uint64_t line, bool) {
+        // Match the ordinary symbolizer's plain strings for str subclasses.
+        auto asString = [](py::handle value) {
+          return PyUnicode_CheckExact(value.ptr())
+              ? py::reinterpret_borrow<py::str>(value)
+              : py::str(py::cast<std::string>(value));
+        };
+        auto file = asString(filename);
+        auto function = asString(name);
+        if (keep(file, function).cast<bool>()) {
+          result.append(py::make_tuple(file, line, function));
+        }
+      });
   return result;
 }
 
