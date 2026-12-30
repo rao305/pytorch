@@ -1223,11 +1223,14 @@ def run_joint_graph_passes_on_hops(
                 f"expected joint_hop_gm to be GraphModule, got {type(joint_hop_gm)}"
             )
 
-        # FX may have rebuilt either module without its metadata.
-        # See Note [CUDA MemPool inheritance in subgraphs].
-        traced_without_ambient_mempool = any(
-            meta.get("traced_without_ambient_mempool")
-            for meta in (fw_hop_gm.meta, fw_hop_node.meta, joint_hop_gm.meta, node.meta)
+        # Both partitions come from the same region. Save its metadata
+        # before prepare_for_partitioner rebuilds the joint module. The call
+        # nodes retain the flag if FX already rebuilt either module.
+        mempool_sources = (
+            fw_hop_gm.meta,
+            fw_hop_node.meta,
+            joint_hop_gm.meta,
+            node.meta,
         )
 
         # Prepare the graph for the partitioner
@@ -1259,9 +1262,10 @@ def run_joint_graph_passes_on_hops(
             else:
                 raise
 
-        if traced_without_ambient_mempool:
-            for partition in (new_fw_hop_gm, new_bw_hop_gm):
-                partition.meta["traced_without_ambient_mempool"] = True
+        for partition in (new_fw_hop_gm, new_bw_hop_gm):
+            torch.fx.traceback._copy_mempool_trace_flag(
+                partition.meta, *mempool_sources
+            )
 
         # Save the new forward and backward graph modules
         new_hop_graphs[identifier].new_fw_hop_gm = new_fw_hop_gm
@@ -1338,9 +1342,9 @@ def run_joint_graph_passes_on_hops(
         # Copy all the fields from the old call_function node. And then override
         # the `val` meta field with the outputs of new_hop_gm.
         new_call_function_node.meta = copy.copy(old_call_function_node.meta)
-        # See Note [CUDA MemPool inheritance in subgraphs].
-        if new_hop_gm.meta.get("traced_without_ambient_mempool"):
-            new_call_function_node.meta["traced_without_ambient_mempool"] = True
+        torch.fx.traceback._copy_mempool_trace_flag(
+            new_call_function_node.meta, new_hop_gm.meta
+        )
 
         output = new_hop_gm.graph.find_nodes(op="output")[0]
         out_example_vals = [n.meta["val"] if n else None for n in output.args[0]]
